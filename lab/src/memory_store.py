@@ -139,6 +139,15 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             "chỉ là nơi đi họp",
             "chỉ nói đùa",
         )):
+            stable_fact = re.search(
+                r"nghề của mình vẫn là\s+([^.!?,;]+)",
+                text,
+                re.IGNORECASE,
+            )
+
+            if stable_fact:
+                facts["profession"] = stable_fact.group(1).strip()
+
             continue
 
         # Name
@@ -174,25 +183,46 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             ):
                 facts["location"] = location
 
-        # Current profession
-        match = re.search(
-            r"(?:giờ\s+(?:mình\s+)?chuyển sang|"
-            r"mình\s+(?:đang\s+)?làm|"
-            r"tôi\s+(?:đang\s+)?làm|"
-            r"nghề của mình vẫn là)"
-            r"\s+([^.!?,]+)",
+        # Explicit location correction
+        correction = re.search(
+            r"(?:giờ|hiện tại|bây giờ)\s+"
+            r"(?:(?:mình|tôi|em)\s+)?"
+            r"chuyển sang\s+(?:sống\s+)?ở\s+([^.!?,;]+)",
             text,
             re.IGNORECASE,
         )
+
+        if correction:
+            facts["location"] = correction.group(1).strip()
+
+        # Current profession
+        match = re.search(
+            r"(?:giờ\s+(?:mình\s+)?chuyển sang\s+"
+            r"(?!sống\b|ở\b)|"
+            r"mình\s+(?:đang\s+)?làm\s+|"
+            r"tôi\s+(?:đang\s+)?làm\s+|"
+            r"nghề của mình vẫn là\s+)"
+            r"([^.!?,]+)",
+            text,
+            re.IGNORECASE,
+        )
+
         if match:
             value = match.group(1).strip()
+
             value = re.split(
                 r"\s+(?:chứ không|cho startup|nữa)",
                 value,
                 maxsplit=1,
                 flags=re.IGNORECASE,
-            )[0]
-            facts["profession"] = value
+            )[0].strip()
+
+            if value and not re.match(
+                r"^(?:sống|ở)\b",
+                value,
+                re.IGNORECASE,
+            ):
+                facts["profession"] = value
 
         # Favorite drink
         match = re.search(
