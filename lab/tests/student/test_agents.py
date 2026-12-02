@@ -156,3 +156,36 @@ def test_memory_decay_restart_and_refresh(tmp_path: Path) -> None:
     restarted.reply("decay-user", "confirm", "Mình làm QA engineer.")
     assert "QA engineer" in restarted.reply("decay-user", "after", "Mình làm nghề gì?")["response"]
     assert restarted.memory_confidence("decay-user", "profession") == 0.9
+
+
+# B3: no API key or network needed for routing regression tests.
+def test_live_routing_and_memory(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import agent_advanced
+    import agent_baseline
+
+    class FakeModel:
+        def __init__(self):
+            self.calls = []
+        def invoke(self, messages):
+            self.calls.append(messages)
+            return SimpleNamespace(content="Test response", usage_metadata={"input_tokens": 42})
+
+    advanced_model, baseline_model = FakeModel(), FakeModel()
+    monkeypatch.setattr(agent_advanced, "build_chat_model", lambda config: advanced_model)
+    monkeypatch.setattr(agent_baseline, "build_chat_model", lambda config: baseline_model)
+    config = replace(make_config(tmp_path), live_mode=True)
+    advanced = AdvancedAgent(config)
+    baseline = BaselineAgent(config)
+    for agent in (advanced, baseline):
+        agent.reply("alpha", "learn", "Mình tên là Mai Linh.")
+        result = agent.reply("alpha", "fresh", "Mình tên gì?")
+        assert result["mode"] == "live"
+        assert result["provider_input_tokens"] == 42
+    payload = json.loads(advanced_model.calls[-1][-1][1])
+    assert payload["confirmed_profile"]["name"] == "Mai Linh"
+    assert "Mai Linh" not in str(baseline_model.calls[-1])
+    assert BaselineAgent(config, force_offline=True).reply("alpha", "offline", "Hello")["mode"] == "offline"
+    assert AdvancedAgent(config, force_offline=True).reply("alpha", "offline", "Hello")["mode"] == "offline"
+    assert len(advanced_model.calls) == len(baseline_model.calls) == 2
