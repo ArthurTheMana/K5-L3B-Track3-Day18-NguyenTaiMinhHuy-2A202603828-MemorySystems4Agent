@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+import re
 
 from config import LabConfig, load_config
 from memory_store import CompactMemoryManager, UserProfileStore, estimate_tokens, extract_profile_updates, merge_response_style, PROFILE_FIELDS
@@ -98,6 +99,13 @@ class AdvancedAgent:
         if updated != original:
             self.profile_store.write_text(user_id, updated)
 
+    def _profile_confidence(self, message: str) -> float:
+        """B1: conservative heuristic score, not a calibrated probability."""
+        text = normalize_text(message).casefold()
+        if re.search(r"\b(?:hình như|có lẽ|chưa chắc|không chắc|nghe nói|mình đoán|tôi đoán)\b", text):
+            return 0.4
+        return 0.9
+
     def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """TODO CP3: implement the deterministic advanced path.
 
@@ -111,7 +119,10 @@ class AdvancedAgent:
         """
 
         updates = extract_profile_updates(message)
-        self._persist_profile_updates(user_id, updates)
+        # B1: gate persistent writes; session history remains available.
+        confidence = self._profile_confidence(message)
+        if updates and confidence >= self.config.confidence_threshold:
+            self._persist_profile_updates(user_id, updates)
         self.compact_memory.append(thread_id, "user", message)
         prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
         self.thread_prompt_tokens[thread_id] = self.prompt_token_usage(thread_id) + prompt_tokens

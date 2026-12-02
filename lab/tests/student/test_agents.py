@@ -119,3 +119,20 @@ def test_repeated_compaction_keeps_stable_fact():
         manager.append('long', 'user', f'Ghi chú {i}: ' + 'nội dung dự án ' * 60)
     assert manager.compaction_count('long') > 1
     assert 'Hồng Vân' in manager.context('long')['summary']
+
+
+# B1: compare identical input with different confidence thresholds.
+def test_confidence_threshold_low_vs_high(tmp_path: Path):
+    config = make_config(tmp_path)
+    strict = AdvancedAgent(replace(config, state_dir=tmp_path / "strict", confidence_threshold=0.7), force_offline=True)
+    permissive = AdvancedAgent(replace(config, state_dir=tmp_path / "permissive", confidence_threshold=0.3), force_offline=True)
+    for agent in (strict, permissive):
+        agent.reply("alpha", "learn", "Mình làm QA engineer.")
+        assert "QA engineer" in agent.profile_store.read_text("alpha")
+        agent.reply("alpha", "learn", "Hình như mình làm Data engineer.")
+    assert "QA engineer" in strict.profile_store.read_text("alpha")
+    assert "Data engineer" not in strict.profile_store.read_text("alpha")
+    assert "Data engineer" in permissive.profile_store.read_text("alpha")
+    assert "QA engineer" in strict.reply("alpha", "fresh", "Mình làm nghề gì?")["response"]
+    strict.reply("alpha", "confirm", "Mình làm Data engineer.")
+    assert "Data engineer" in strict.reply("alpha", "fresh2", "Mình làm nghề gì?")["response"]
