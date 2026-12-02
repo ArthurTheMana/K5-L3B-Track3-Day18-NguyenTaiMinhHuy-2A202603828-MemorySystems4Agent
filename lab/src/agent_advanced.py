@@ -1,17 +1,10 @@
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import (
-    CompactMemoryManager,
-    UserProfileStore,
-    estimate_tokens,
-    extract_profile_updates,
-    PROFILE_FIELDS,
-)
+from memory_store import CompactMemoryManager, UserProfileStore, estimate_tokens, extract_profile_updates, merge_response_style, PROFILE_FIELDS
 from model_provider import build_chat_model
 from vi_text import normalize_text
 
@@ -31,23 +24,14 @@ class AdvancedAgent:
     3. compact memory for long threads
     """
 
-    def __init__(
-        self,
-        config: LabConfig | None = None,
-        force_offline: bool = False,
-    ) -> None:
+    def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
         self.config = config or load_config()
         self.force_offline = force_offline
-
-        self.profile_store = UserProfileStore(
-            self.config.state_dir / "profiles"
-        )
-
+        self.profile_store = UserProfileStore(self.config.state_dir / "profiles")
         self.compact_memory = CompactMemoryManager(
             threshold_tokens=self.config.compact_threshold_tokens,
             keep_messages=self.config.compact_keep_messages,
         )
-
         self.thread_tokens: dict[str, int] = {}
         self.thread_prompt_tokens: dict[str, int] = {}
 
@@ -56,12 +40,7 @@ class AdvancedAgent:
         #     self.langchain_agent = self._maybe_build_langchain_agent()
         self.langchain_agent = None
 
-    def reply(
-        self,
-        user_id: str,
-        thread_id: str,
-        message: str,
-    ) -> dict[str, Any]:
+    def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """TODO CP3: route between offline mode and live mode.
 
         Return contract (dùng chung cho benchmark và chấm tự động):
@@ -69,9 +48,7 @@ class AdvancedAgent:
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
 
-        return self._reply_offline(
-            user_id, thread_id, message
-        )
+        return self._reply_offline(user_id, thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
         return self.thread_tokens.get(thread_id, 0)
@@ -87,81 +64,41 @@ class AdvancedAgent:
 
     def _read_profile_facts(self, user_id: str) -> dict[str, str]:
         """Read structured facts from the persistent markdown profile."""
-
-        profile = self.profile_store.read_text(user_id)
-        facts: dict[str, str] = {}
-
-        for line in profile.splitlines():
+        facts = {}
+        for line in self.profile_store.read_text(user_id).splitlines():
             line = line.strip().removeprefix("- ")
-
-            if ":" not in line:
-                continue
-
-            key, value = line.split(":", 1)
-            key = key.strip()
-            value = value.strip()
-
-            if key in PROFILE_FIELDS and value:
-                facts[key] = value
-
+            if ":" in line:
+                key, value = (part.strip() for part in line.split(":", 1))
+                if key in PROFILE_FIELDS and value:
+                    facts[key] = value
         return facts
 
-    def _persist_profile_updates(
-        self,
-        user_id: str,
-        updates: dict[str, str],
-    ) -> None:
-        """Merge new stable facts into User.md."""
-
+    def _persist_profile_updates(self, user_id: str, updates: dict[str, str]) -> None:
+        """Merge stable facts into User.md, preserving unrelated content."""
         if not updates:
             return
-
         original = self.profile_store.read_text(user_id)
         facts = self._read_profile_facts(user_id)
-
-        # New facts replace outdated facts.
-        facts.update({
-            key: value
-            for key, value in updates.items()
-            if key in PROFILE_FIELDS and value.strip()
-        })
-
-        # Preserve other existing markdown content.
+        updates = dict(updates)
+        if "response_style" in updates:
+            updates["response_style"] = merge_response_style(facts.get("response_style", ""), updates["response_style"])
+        facts.update({key: value for key, value in updates.items() if key in PROFILE_FIELDS and value.strip()})
         extra_lines = []
-
         for line in original.splitlines():
             clean = line.strip().removeprefix("- ")
-            key = clean.split(":", 1)[0].strip()
-
-            if key in PROFILE_FIELDS:
+            if clean.split(":", 1)[0].strip() in PROFILE_FIELDS or clean == "# User Profile":
                 continue
-
-            if clean == "# User Profile":
-                continue
-
             if line.strip():
                 extra_lines.append(line)
-
         lines = ["# User Profile", ""]
-
-        for key in PROFILE_FIELDS:
-            if key in facts:
-                lines.append(f"- {key}: {facts[key]}")
-
+        lines.extend(f"- {key}: {facts[key]}" for key in PROFILE_FIELDS if key in facts)
         if extra_lines:
             lines.extend(["", *extra_lines])
-
         updated = "\n".join(lines) + "\n"
-
         if updated != original:
             self.profile_store.write_text(user_id, updated)
 
-    def _reply_offline(
-        self,
-        user_id: str,
-        thread_id: str,
-        message: str,
-    ) -> dict[str, Any]:
+    def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """TODO CP3: implement the deterministic advanced path.
 
         Pseudocode:
@@ -173,54 +110,17 @@ class AdvancedAgent:
         6. Append the assistant reply and update token counters.
         """
 
-        # 1. Extract stable information.
         updates = extract_profile_updates(message)
-
-        # 2. Persist profile facts.
         self._persist_profile_updates(user_id, updates)
+        self.compact_memory.append(thread_id, "user", message)
+        prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
+        self.thread_prompt_tokens[thread_id] = self.prompt_token_usage(thread_id) + prompt_tokens
+        response = self._offline_response(user_id, thread_id, message)
+        self.compact_memory.append(thread_id, "assistant", response)
+        self.thread_tokens[thread_id] = self.token_usage(thread_id) + estimate_tokens(message) + estimate_tokens(response)
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "offline"}
 
-        # 3. Append the current user message.
-        self.compact_memory.append(
-            thread_id, "user", message
-        )
-
-        # 4. Estimate prompt context before generating the reply.
-        prompt_tokens = self._estimate_prompt_context_tokens(
-            user_id, thread_id
-        )
-
-        self.thread_prompt_tokens[thread_id] = (
-            self.prompt_token_usage(thread_id)
-            + prompt_tokens
-        )
-
-        # 5. Generate a deterministic memory-based response.
-        response = self._offline_response(
-            user_id, thread_id, message
-        )
-
-        # 6. Store the reply and update token counters.
-        self.compact_memory.append(
-            thread_id, "assistant", response
-        )
-
-        self.thread_tokens[thread_id] = (
-            self.token_usage(thread_id)
-            + estimate_tokens(message)
-            + estimate_tokens(response)
-        )
-
-        return {
-            "response": response,
-            "prompt_tokens": prompt_tokens,
-            "mode": "offline",
-        }
-
-    def _estimate_prompt_context_tokens(
-        self,
-        user_id: str,
-        thread_id: str,
-    ) -> int:
+    def _estimate_prompt_context_tokens(self, user_id: str, thread_id: str) -> int:
         """TODO CP3: estimate the context carried into one turn.
 
         Hint:
@@ -229,25 +129,10 @@ class AdvancedAgent:
         - Include recent kept messages
         """
 
-        profile = self.profile_store.read_text(user_id)
         context = self.compact_memory.context(thread_id)
+        return (estimate_tokens(self.profile_store.read_text(user_id)) + estimate_tokens(context["summary"]) + sum(estimate_tokens(m["content"]) for m in context["messages"]))
 
-        total = estimate_tokens(profile)
-        total += estimate_tokens(context["summary"])
-
-        total += sum(
-            estimate_tokens(item["content"])
-            for item in context["messages"]
-        )
-
-        return total
-
-    def _offline_response(
-        self,
-        user_id: str,
-        thread_id: str,
-        message: str,
-    ) -> str:
+    def _offline_response(self, user_id: str, thread_id: str, message: str) -> str:
         """TODO CP3: return a deterministic answer using persisted memory.
 
         Make sure the advanced agent can answer questions like:
@@ -258,99 +143,31 @@ class AdvancedAgent:
         """
 
         query = normalize_text(message).casefold()
-
         context = self.compact_memory.context(thread_id)
-        facts: dict[str, str] = {}
-
-        # Recall stable facts from compacted history.
+        facts = {}
         for line in context["summary"].splitlines():
             if ":" in line:
                 key, value = line.split(":", 1)
-
                 if key in PROFILE_FIELDS:
                     facts[key] = value.strip()
-
-        # Recall facts from recent user messages.
         for item in context["messages"]:
             if item["role"] == "user":
-                facts.update(
-                    extract_profile_updates(item["content"])
-                )
-
-        # Persistent profile takes priority over outdated history.
+                facts.update(extract_profile_updates(item["content"]))
         facts.update(self._read_profile_facts(user_id))
-
-        recall_request = (
-            "?" in query
-            or any(marker in query for marker in (
-                "nhắc lại",
-                "tóm tắt",
-                "còn nhớ",
-                "cho mình biết",
-            ))
-        )
-
-        if not recall_request:
+        if not ("?" in query or any(marker in query for marker in ("nhắc lại", "tóm tắt", "còn nhớ", "cho mình biết"))):
             return "Mình đã hiểu thông tin bạn chia sẻ."
-
         field_keywords = {
-            "name": (
-                "tên",
-            ),
-            "location": (
-                "ở đâu",
-                "nơi ở",
-                "nơi mình",
-                "đang sống",
-                "sống ở",
-                "đang ở",
-            ),
-            "profession": (
-                "nghề",
-                "công việc",
-                "làm gì",
-                "nghề nghiệp",
-            ),
-            "response_style": (
-                "style",
-                "phong cách",
-                "trả lời",
-                "trình bày",
-            ),
-            "interests": (
-                "quan tâm",
-                "kỹ thuật",
-                "chủ đề",
-                "thích gì",
-            ),
-            "favorite_drink": (
-                "đồ uống",
-                "uống gì",
-            ),
-            "favorite_food": (
-                "món ăn",
-                "ăn gì",
-            ),
-            "pet": (
-                "thú cưng",
-                "nuôi con",
-                "nuôi gì",
-            ),
+            "name": ("tên",),
+            "location": ("ở đâu", "nơi ở", "nơi mình", "đang sống", "sống ở", "đang ở", "còn ở", "hiện ở", "địa điểm", "nơi cư trú", "có sống ở"),
+            "profession": ("nghề", "công việc", "làm gì", "nghề nghiệp"),
+            "response_style": ("style", "phong cách", "trả lời", "trình bày"),
+            "interests": ("quan tâm", "kỹ thuật", "chủ đề", "thích gì"),
+            "favorite_drink": ("đồ uống", "uống gì"),
+            "favorite_food": ("món ăn", "ăn gì"),
+            "pet": ("thú cưng", "nuôi con", "nuôi gì"),
         }
-
-        recalled = []
-
-        for key, keywords in field_keywords.items():
-            if any(word in query for word in keywords):
-                if key in facts:
-                    recalled.append(
-                        f"{PROFILE_FIELDS[key]}: {facts[key]}"
-                    )
-
-        if recalled:
-            return "; ".join(recalled) + "."
-
-        return "Mình chưa có thông tin đó trong bộ nhớ."
+        recalled = [f"{PROFILE_FIELDS[key]}: {facts[key]}" for key, words in field_keywords.items() if key in facts and any(word in query for word in words)]
+        return "; ".join(recalled) + "." if recalled else "Mình chưa có thông tin đó trong bộ nhớ."
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
