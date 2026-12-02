@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 import re
+import json
+import time
+from typing import Callable
 
 from config import LabConfig, load_config
 from memory_store import CompactMemoryManager, UserProfileStore, estimate_tokens, extract_profile_updates, merge_response_style, PROFILE_FIELDS
@@ -25,9 +28,13 @@ class AdvancedAgent:
     3. compact memory for long threads
     """
 
-    def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
+    def __init__(self, config: LabConfig | None = None, force_offline: bool = False, *, clock: Callable[[], float] = time.time, decay_half_life_days: float = 30.0) -> None:
         self.config = config or load_config()
         self.force_offline = force_offline
+        if decay_half_life_days <= 0:
+            raise ValueError("Half-life must be positive")
+        self.clock = clock
+        self.decay_half_life_days = decay_half_life_days
         self.profile_store = UserProfileStore(self.config.state_dir / "profiles")
         self.compact_memory = CompactMemoryManager(
             threshold_tokens=self.config.compact_threshold_tokens,
@@ -58,7 +65,8 @@ class AdvancedAgent:
         return self.thread_prompt_tokens.get(thread_id, 0)
 
     def memory_file_size(self, user_id: str) -> int:
-        return self.profile_store.file_size(user_id)
+        path = self._decay_path(user_id)
+        return self.profile_store.file_size(user_id) + (path.stat().st_size if path.exists() else 0)
 
     def compaction_count(self, thread_id: str) -> int:
         return self.compact_memory.compaction_count(thread_id)
@@ -99,6 +107,37 @@ class AdvancedAgent:
         if updated != original:
             self.profile_store.write_text(user_id, updated)
 
+    # B2: retain facts on disk, but gate stale mutable facts at recall time.
+    DECAY_FIELDS = frozenset({"location", "profession"})
+
+    def _decay_path(self, user_id: str):
+        path = self.profile_store.path_for(user_id).with_name("decay.json")
+        if not path.resolve().is_relative_to(self.profile_store.root_dir.resolve()):
+            raise ValueError("Invalid decay metadata path")
+        return path
+
+    def _decay_metadata(self, user_id: str) -> dict:
+        path = self._decay_path(user_id)
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    def _refresh_decay(self, user_id: str, updates: dict, confidence: float) -> None:
+        fields = self.DECAY_FIELDS.intersection(updates)
+        if not fields:
+            return
+        metadata = self._decay_metadata(user_id)
+        for key in fields:
+            metadata[key] = {"confirmed_at": int(self.clock()), "confidence": confidence}
+        path = self._decay_path(user_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    def memory_confidence(self, user_id: str, key: str) -> float:
+        item = self._decay_metadata(user_id).get(key)
+        if not item:
+            return 1.0  # Legacy facts: no known timestamp; do not invent an age.
+        age_days = max(0.0, self.clock() - item["confirmed_at"]) / 86400
+        return item["confidence"] * 0.5 ** (age_days / self.decay_half_life_days)
+
     def _profile_confidence(self, message: str) -> float:
         """B1: conservative heuristic score, not a calibrated probability."""
         text = normalize_text(message).casefold()
@@ -123,6 +162,7 @@ class AdvancedAgent:
         confidence = self._profile_confidence(message)
         if updates and confidence >= self.config.confidence_threshold:
             self._persist_profile_updates(user_id, updates)
+            self._refresh_decay(user_id, updates, confidence)
         self.compact_memory.append(thread_id, "user", message)
         prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
         self.thread_prompt_tokens[thread_id] = self.prompt_token_usage(thread_id) + prompt_tokens
@@ -177,7 +217,14 @@ class AdvancedAgent:
             "favorite_food": ("món ăn", "ăn gì"),
             "pet": ("thú cưng", "nuôi con", "nuôi gì"),
         }
-        recalled = [f"{PROFILE_FIELDS[key]}: {facts[key]}" for key, words in field_keywords.items() if key in facts and any(word in query for word in words)]
+        recalled = []
+        for key, words in field_keywords.items():
+            if key not in facts or not any(word in query for word in words):
+                continue
+            if key in self.DECAY_FIELDS and self.memory_confidence(user_id, key) < self.config.confidence_threshold:
+                recalled.append(f"{PROFILE_FIELDS[key]}: thông tin đã cũ, bạn vui lòng xác nhận lại")
+            else:
+                recalled.append(f"{PROFILE_FIELDS[key]}: {facts[key]}")
         return "; ".join(recalled) + "." if recalled else "Mình chưa có thông tin đó trong bộ nhớ."
 
     def _maybe_build_langchain_agent(self):

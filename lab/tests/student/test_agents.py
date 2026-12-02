@@ -136,3 +136,23 @@ def test_confidence_threshold_low_vs_high(tmp_path: Path):
     assert "QA engineer" in strict.reply("alpha", "fresh", "Mình làm nghề gì?")["response"]
     strict.reply("alpha", "confirm", "Mình làm Data engineer.")
     assert "Data engineer" in strict.reply("alpha", "fresh2", "Mình làm nghề gì?")["response"]
+
+
+def test_memory_decay_restart_and_refresh(tmp_path: Path) -> None:
+    """B2: deterministic aging, restart, no deletion, and confirmation refresh."""
+    config = replace(make_config(tmp_path), confidence_threshold=0.7)
+    now = [1_800_000_000.0]
+    clock = lambda: now[0]
+    agent = AdvancedAgent(config, force_offline=True, clock=clock)
+    agent.reply("decay-user", "learn", "Mình tên là Mai. Mình làm QA engineer.")
+    assert "QA engineer" in agent.reply("decay-user", "fresh", "Mình làm nghề gì?")["response"]
+    now[0] += 30 * 86400
+    restarted = AdvancedAgent(config, force_offline=True, clock=clock)
+    assert abs(restarted.memory_confidence("decay-user", "profession") - 0.45) < 1e-9
+    answer = restarted.reply("decay-user", "new", "Mình làm nghề gì?")["response"]
+    assert "xác nhận lại" in answer and "QA engineer" not in answer
+    assert "QA engineer" in restarted.profile_store.read_text("decay-user")
+    assert "Mai" in restarted.reply("decay-user", "name", "Mình tên gì?")["response"]
+    restarted.reply("decay-user", "confirm", "Mình làm QA engineer.")
+    assert "QA engineer" in restarted.reply("decay-user", "after", "Mình làm nghề gì?")["response"]
+    assert restarted.memory_confidence("decay-user", "profession") == 0.9
